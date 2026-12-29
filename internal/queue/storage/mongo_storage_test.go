@@ -45,14 +45,10 @@ type retryFindCollection struct {
 	MongoCollectionInterface
 	errors []error
 	calls  int
-	called chan struct{}
 }
 
 func (col *retryFindCollection) Find(context.Context, interface{}, ...options.Lister[options.FindOptions]) (*mongo.Cursor, error) {
 	col.calls++
-	if col.called != nil && col.calls == 1 {
-		col.called <- struct{}{}
-	}
 
 	if len(col.errors) > 0 {
 		err := col.errors[0]
@@ -63,6 +59,31 @@ func (col *retryFindCollection) Find(context.Context, interface{}, ...options.Li
 	}
 
 	return mongo.NewCursorFromDocuments(make([]interface{}, 0), nil, nil)
+}
+
+type retryCursor struct {
+	messages []message.Message
+	err      error
+}
+
+type contextDoneSignal struct {
+	context.Context
+	called chan struct{}
+}
+
+func (ctx contextDoneSignal) Done() <-chan struct{} {
+	select {
+	case ctx.called <- struct{}{}:
+	default:
+	}
+
+	return ctx.Context.Done()
+}
+
+func (cursor retryCursor) All(_ context.Context, results any) error {
+	messages := results.(*[]message.Message)
+	*messages = append(*messages, cursor.messages...)
+	return cursor.err
 }
 
 func newMockCollection() *MockCollection {
@@ -425,71 +446,151 @@ func TestFindWithLimitAndBatchVariations(t *testing.T) {
 	testFindBatch(t, &lim, &batch)
 }
 
-func TestFindRetriesTransientNetworkError(t *testing.T) {
-	colMock := &retryFindCollection{
-		errors: []error{
-			networkFindError(),
-			nil,
+func TestFindRetryPolicy(t *testing.T) {
+	tests := []struct {
+		name          string
+		errors        []error
+		expectedCalls int
+		expectedError string
+	}{
+		{
+			name:          "retries network errors",
+			errors:        []error{networkFindError(), nil},
+			expectedCalls: 2,
+		},
+		{
+			name:          "retries server selection timeouts",
+			errors:        []error{fmt.Errorf("server selection failed: %w", context.DeadlineExceeded), nil},
+			expectedCalls: 2,
+		},
+		{
+			name:          "retries labeled failover errors",
+			errors:        []error{mongo.CommandError{Message: "replica set failover", Labels: []string{"RetryableReadError"}}, nil},
+			expectedCalls: 2,
+		},
+		{
+			name:          "stops after the attempt limit",
+			errors:        []error{networkFindError(), networkFindError(), networkFindError(), networkFindError()},
+			expectedCalls: mongoReadMaxAttempts,
+			expectedError: "broken pipe",
+		},
+		{
+			name:          "does not retry permanent errors",
+			errors:        []error{fmt.Errorf("query rejected")},
+			expectedCalls: 1,
+			expectedError: "query rejected",
+		},
+		{
+			name:          "does not retry max time errors",
+			errors:        []error{mongo.CommandError{Code: 50, Name: "MaxTimeMSExpired", Message: "operation exceeded time limit"}},
+			expectedCalls: 1,
+			expectedError: "operation exceeded time limit",
+		},
+		{
+			name:          "retries unlabeled replica failover codes",
+			errors:        []error{mongo.CommandError{Code: 11602, Message: "replica state changed"}, nil},
+			expectedCalls: 2,
 		},
 	}
-	storage := &MongoStorage{messagesCollection: colMock}
 
-	messages, err := storage.Find(context.Background(), &FindOptions{Limit: 1})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			colMock := &retryFindCollection{errors: tt.errors}
+			storage := &MongoStorage{messagesCollection: colMock}
+
+			messages, err := storage.Find(context.Background(), &FindOptions{Limit: 1})
+
+			if tt.expectedError == "" {
+				require.NoError(t, err)
+				require.Empty(t, messages)
+			} else {
+				require.ErrorContains(t, err, tt.expectedError)
+			}
+			require.Equal(t, tt.expectedCalls, colMock.calls)
+		})
+	}
+}
+
+func TestFindRetriesCursorReadFailureWithoutReturningPartialResults(t *testing.T) {
+	cursors := []retryCursor{
+		{messages: []message.Message{{ID: "partial"}}, err: networkFindError()},
+		{messages: []message.Message{{ID: "complete"}}},
+	}
+	calls := 0
+
+	messages, err := retryMongoRead(context.Background(), func(ctx context.Context) ([]message.Message, error) {
+		cursor := cursors[calls]
+		calls++
+		return readMessagesFromCursor(ctx, cursor, 1)
+	})
 
 	require.NoError(t, err)
-	require.Empty(t, messages)
-	require.Equal(t, 2, colMock.calls)
+	require.Equal(t, 2, calls)
+	require.Equal(t, []message.Message{{ID: "complete"}}, messages)
 }
 
-func TestFindStopsRetryingAfterBoundedAttempts(t *testing.T) {
-	colMock := &retryFindCollection{
-		errors: []error{
-			networkFindError(),
-			networkFindError(),
-			networkFindError(),
-			networkFindError(),
-		},
-	}
-	storage := &MongoStorage{messagesCollection: colMock}
-
-	_, err := storage.Find(context.Background(), &FindOptions{Limit: 1})
-
-	require.Error(t, err)
-	require.Equal(t, 3, colMock.calls)
-}
-
-func TestFindReturnsContextErrorWhenRetryWaitIsCanceled(t *testing.T) {
-	colMock := &retryFindCollection{
-		errors: []error{networkFindError()},
-		called: make(chan struct{}, 1),
-	}
-	storage := &MongoStorage{messagesCollection: colMock}
-	ctx, cancel := context.WithCancel(context.Background())
+func TestWaitForRetryReturnsWhenContextIsCanceled(t *testing.T) {
+	baseCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	ctx := contextDoneSignal{Context: baseCtx, called: make(chan struct{}, 1)}
 	result := make(chan error, 1)
 
 	go func() {
-		_, err := storage.Find(ctx, &FindOptions{Limit: 1})
-		result <- err
+		result <- waitForRetryOrContext(ctx, make(chan time.Time), networkFindError())
 	}()
 
-	<-colMock.called
-	time.Sleep(10 * time.Millisecond)
-	cancel()
-	err := <-result
+	select {
+	case <-ctx.called:
+		cancel()
+	case <-time.After(time.Second):
+		t.Fatal("retry wait did not begin")
+	}
 
-	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, 1, colMock.calls)
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorContains(t, err, "broken pipe")
+	case <-time.After(time.Second):
+		t.Fatal("retry wait did not stop after cancellation")
+	}
 }
 
-func TestFindDoesNotRetryNonTransientError(t *testing.T) {
-	colMock := &retryFindCollection{errors: []error{fmt.Errorf("query rejected")}}
-	storage := &MongoStorage{messagesCollection: colMock}
+func TestRetryMongoReadStopsWhenDelayWouldExceedLease(t *testing.T) {
+	ctx := WithReadRetryDeadline(context.Background(), time.Now().Add(10*time.Millisecond))
+	calls := 0
 
-	_, err := storage.Find(context.Background(), &FindOptions{Limit: 1})
+	_, err := retryMongoRead(ctx, func(context.Context) ([]message.Message, error) {
+		calls++
+		return nil, networkFindError()
+	})
 
-	require.ErrorContains(t, err, "query rejected")
-	require.Equal(t, 1, colMock.calls)
+	require.ErrorContains(t, err, "broken pipe")
+	require.Equal(t, 1, calls)
+}
+
+func TestRetryMongoReadDiscardsSuccessAfterLeaseExpires(t *testing.T) {
+	ctx := WithReadRetryDeadline(context.Background(), time.Now().Add(300*time.Millisecond))
+	calls := 0
+
+	_, err := retryMongoRead(ctx, func(readCtx context.Context) ([]message.Message, error) {
+		calls++
+		if calls == 1 {
+			return nil, networkFindError()
+		}
+
+		if _, ok := readCtx.Deadline(); ok {
+			return nil, fmt.Errorf("retry context unexpectedly has a deadline")
+		}
+		select {
+		case <-readCtx.Done():
+		case <-time.After(time.Second):
+		}
+		return []message.Message{{ID: "123"}}, nil
+	})
+
+	require.ErrorContains(t, err, "exceeded the ack deadline")
+	require.ErrorContains(t, err, "broken pipe")
+	require.Equal(t, 2, calls)
 }
 
 func networkFindError() error {
