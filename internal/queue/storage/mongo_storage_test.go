@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/elliotchance/orderedmap/v2"
 	"github.com/spf13/viper"
@@ -38,6 +39,30 @@ type MockDetails struct {
 
 type MockCollection struct {
 	mockDetails map[string]*MockDetails
+}
+
+type retryFindCollection struct {
+	MongoCollectionInterface
+	errors []error
+	calls  int
+	called chan struct{}
+}
+
+func (col *retryFindCollection) Find(context.Context, interface{}, ...options.Lister[options.FindOptions]) (*mongo.Cursor, error) {
+	col.calls++
+	if col.called != nil && col.calls == 1 {
+		col.called <- struct{}{}
+	}
+
+	if len(col.errors) > 0 {
+		err := col.errors[0]
+		col.errors = col.errors[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return mongo.NewCursorFromDocuments(make([]interface{}, 0), nil, nil)
 }
 
 func newMockCollection() *MockCollection {
@@ -398,6 +423,77 @@ func TestFindWithLimitAndBatchVariations(t *testing.T) {
 	lim = int64(10_001)
 	batch = int32(10_000)
 	testFindBatch(t, &lim, &batch)
+}
+
+func TestFindRetriesTransientNetworkError(t *testing.T) {
+	colMock := &retryFindCollection{
+		errors: []error{
+			networkFindError(),
+			nil,
+		},
+	}
+	storage := &MongoStorage{messagesCollection: colMock}
+
+	messages, err := storage.Find(context.Background(), &FindOptions{Limit: 1})
+
+	require.NoError(t, err)
+	require.Empty(t, messages)
+	require.Equal(t, 2, colMock.calls)
+}
+
+func TestFindStopsRetryingAfterBoundedAttempts(t *testing.T) {
+	colMock := &retryFindCollection{
+		errors: []error{
+			networkFindError(),
+			networkFindError(),
+			networkFindError(),
+			networkFindError(),
+		},
+	}
+	storage := &MongoStorage{messagesCollection: colMock}
+
+	_, err := storage.Find(context.Background(), &FindOptions{Limit: 1})
+
+	require.Error(t, err)
+	require.Equal(t, 3, colMock.calls)
+}
+
+func TestFindReturnsContextErrorWhenRetryWaitIsCanceled(t *testing.T) {
+	colMock := &retryFindCollection{
+		errors: []error{networkFindError()},
+		called: make(chan struct{}, 1),
+	}
+	storage := &MongoStorage{messagesCollection: colMock}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+
+	go func() {
+		_, err := storage.Find(ctx, &FindOptions{Limit: 1})
+		result <- err
+	}()
+
+	<-colMock.called
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	err := <-result
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, colMock.calls)
+}
+
+func TestFindDoesNotRetryNonTransientError(t *testing.T) {
+	colMock := &retryFindCollection{errors: []error{fmt.Errorf("query rejected")}}
+	storage := &MongoStorage{messagesCollection: colMock}
+
+	_, err := storage.Find(context.Background(), &FindOptions{Limit: 1})
+
+	require.ErrorContains(t, err, "query rejected")
+	require.Equal(t, 1, colMock.calls)
+}
+
+func networkFindError() error {
+	return mongo.CommandError{Message: "broken pipe", Labels: []string{"NetworkError"}}
 }
 
 func TestResolveFindOptionsShouldReturnErrorWhenApplyFails(t *testing.T) {

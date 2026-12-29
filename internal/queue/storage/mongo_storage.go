@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,11 @@ import (
 )
 
 var errStorageUriRequired = errors.New("storage.uri (DECKARD_STORAGE_URI) is required when storage.type is MONGODB")
+
+const (
+	mongoReadMaxAttempts    = 3
+	mongoReadRetryBaseDelay = 50 * time.Millisecond
+)
 
 type MongoCollectionInterface interface {
 	UpdateOne(ctx context.Context, filter interface{}, update interface{}, opts ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error)
@@ -391,20 +397,49 @@ func (storage *MongoStorage) Find(ctx context.Context, opt *FindOptions) ([]mess
 		collection = storage.messagesCollectionPrimaryRead
 	}
 
-	cursor, err := collection.Find(ctx, mongoFilter, findOptions)
-	if err != nil {
-		return nil, fmt.Errorf("error finding storage elements: %w", err)
+	for attempt := 1; attempt <= mongoReadMaxAttempts; attempt++ {
+		cursor, err := collection.Find(ctx, mongoFilter, findOptions)
+		if err != nil {
+			err = fmt.Errorf("error finding storage elements: %w", err)
+		} else {
+			messages := make([]message.Message, 0, opt.Limit)
+			if cursorErr := cursor.All(ctx, &messages); cursorErr != nil {
+				err = fmt.Errorf("error to fetch cursor: %w", cursorErr)
+			} else {
+				return messages, nil
+			}
+		}
+
+		if attempt == mongoReadMaxAttempts || !mongo.IsNetworkError(err) {
+			return nil, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctxErr, err))
+		}
+
+		retryDelay := mongoReadRetryBaseDelay*time.Duration(1<<(attempt-1)) +
+			time.Duration(rand.Int64N(int64(mongoReadRetryBaseDelay)))
+		logger.S(ctx).Warnf("Transient MongoDB read failure (%d/%d attempts). Retrying in %s: %v",
+			attempt, mongoReadMaxAttempts, retryDelay, err)
+
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return nil, fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctx.Err(), err))
+		case <-timer.C:
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctxErr, err))
+			}
+		}
 	}
 
-	messages := make([]message.Message, 0, opt.Limit)
-
-	cursorErr := cursor.All(ctx, &messages)
-
-	if cursorErr != nil {
-		return nil, fmt.Errorf("error to fetch cursor: %w", cursorErr)
-	}
-
-	return messages, nil
+	return nil, errors.New("MongoDB read attempts exhausted")
 }
 
 func (storage *MongoStorage) Remove(ctx context.Context, queue string, ids ...string) (deleted int64, err error) {
