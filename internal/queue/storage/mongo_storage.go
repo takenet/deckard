@@ -405,39 +405,9 @@ func (storage *MongoStorage) Find(ctx context.Context, opt *FindOptions) ([]mess
 func retryMongoRead(ctx context.Context, read func(context.Context) ([]message.Message, error)) ([]message.Message, error) {
 	var lastReadErr error
 	for attempt := 1; attempt <= mongoReadMaxAttempts; attempt++ {
-		readCtx := ctx
-		cancelRead := func() {}
-		if attempt > 1 {
-			if deadline, ok := ReadRetryDeadline(ctx); ok {
-				if !time.Now().Before(deadline) {
-					return nil, fmt.Errorf("MongoDB retry not started before the ack deadline: %w", lastReadErr)
-				}
-				readCtx, cancelRead = withReadRetryDeadline(ctx, deadline)
-			}
-		}
-
-		messages, err := read(readCtx)
-		readCtxErr := readCtx.Err()
-		cancelRead()
+		messages, err := readMongoReadAttempt(ctx, attempt, lastReadErr, read)
 		if err == nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
-			if attempt > 1 {
-				if readCtxErr != nil {
-					return nil, fmt.Errorf("MongoDB read retry exceeded the ack deadline; discarding results: %w", errors.Join(readCtxErr, lastReadErr))
-				}
-				if deadline, ok := ReadRetryDeadline(ctx); ok && !time.Now().Before(deadline) {
-					return nil, fmt.Errorf("MongoDB read retry completed after the ack deadline; discarding results: %w", lastReadErr)
-				}
-			}
 			return messages, nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctxErr, err))
-		}
-		if readCtxErr != nil {
-			return nil, fmt.Errorf("MongoDB read retry exceeded the ack deadline: %w", errors.Join(readCtxErr, lastReadErr, err))
 		}
 		if attempt == mongoReadMaxAttempts || !isTransientMongoReadError(err) {
 			return nil, err
@@ -449,6 +419,43 @@ func retryMongoRead(ctx context.Context, read func(context.Context) ([]message.M
 	}
 
 	return nil, errors.New("MongoDB read attempts exhausted")
+}
+
+func readMongoReadAttempt(ctx context.Context, attempt int, lastReadErr error, read func(context.Context) ([]message.Message, error)) ([]message.Message, error) {
+	readCtx := ctx
+	cancelRead := func() {}
+	if attempt > 1 {
+		if deadline, ok := ReadRetryDeadline(ctx); ok {
+			if !time.Now().Before(deadline) {
+				return nil, fmt.Errorf("MongoDB retry not started before the ack deadline: %w", lastReadErr)
+			}
+			readCtx, cancelRead = withReadRetryDeadline(ctx, deadline)
+		}
+	}
+
+	messages, readErr := read(readCtx)
+	readCtxErr := readCtx.Err()
+	cancelRead()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if readErr == nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctxErr, readErr))
+	}
+	if attempt > 1 && readCtxErr != nil {
+		if readErr == nil {
+			return nil, fmt.Errorf("MongoDB read retry exceeded the ack deadline; discarding results: %w", errors.Join(readCtxErr, lastReadErr))
+		}
+		return nil, fmt.Errorf("MongoDB read retry exceeded the ack deadline: %w", errors.Join(readCtxErr, lastReadErr, readErr))
+	}
+	if readErr == nil && attempt > 1 {
+		if deadline, ok := ReadRetryDeadline(ctx); ok && !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("MongoDB read retry completed after the ack deadline; discarding results: %w", lastReadErr)
+		}
+	}
+
+	return messages, readErr
 }
 
 func isTransientMongoReadError(err error) bool {
