@@ -486,6 +486,9 @@ func isTransientMongoReadError(err error) bool {
 }
 
 func isRetryableMongoReadCode(code int) bool {
+	// See MongoDB's retryable read codes and error-code reference:
+	// https://www.mongodb.com/docs/manual/core/retryable-reads/#retryable-read-error-codes
+	// https://www.mongodb.com/docs/manual/reference/error-codes/
 	switch code {
 	case 6, 7, 89, 91, 134, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436:
 		return true
