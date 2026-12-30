@@ -431,6 +431,7 @@ func readMongoReadAttempt(ctx context.Context, attempt int, lastReadErr error, r
 			}
 			readCtx, cancelRead = withReadRetryDeadline(ctx, deadline)
 		}
+		MarkReadRetryAttempt(ctx)
 	}
 
 	messages, readErr := read(readCtx)

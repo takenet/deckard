@@ -341,9 +341,21 @@ func (pool *Queue) Pull(ctx context.Context, queue string, n int64, minScore *fl
 	}
 
 	// Retry not found elements
-	retryMessages, retryNotFound, err := pool.getFromStorage(storageCtx, notFound, queue, orderedSort, true)
+	retryCtx := storageCtx
+	cancelRetry := func() {}
+	retryWasAttempted := storage.ReadRetryAttempted(storageCtx)
+	if retryWasAttempted {
+		retryCtx, cancelRetry = storage.WithReadRetryAttemptDeadline(storageCtx)
+	}
+	retryMessages, retryNotFound, err := pool.getFromStorage(retryCtx, notFound, queue, orderedSort, true)
+	cancelRetry()
 	if err != nil {
 		return nil, err
+	}
+	if retryWasAttempted {
+		if deadline, ok := storage.ReadRetryDeadline(storageCtx); ok && !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("primary storage lookup completed after the ack deadline; discarding results: %w", context.DeadlineExceeded)
+		}
 	}
 
 	if len(retryNotFound) > 0 {
