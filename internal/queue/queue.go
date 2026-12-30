@@ -313,6 +313,8 @@ func (pool *Queue) TimeoutMessages(ctx context.Context, queue string) ([]string,
 }
 
 func (pool *Queue) Pull(ctx context.Context, queue string, n int64, minScore *float64, maxScore *float64, ackDeadlineMs int64) (*[]message.Message, error) {
+	storageCtx := storage.WithReadRetryDeadline(ctx, pullRetryDeadline(time.Now(), ackDeadlineMs))
+
 	ids, err := pool.cache.PullMessages(ctx, queue, n, minScore, maxScore, ackDeadlineMs)
 	if err != nil {
 		logger.S(ctx).Error("Error pulling cache elements: ", err)
@@ -329,7 +331,7 @@ func (pool *Queue) Pull(ctx context.Context, queue string, n int64, minScore *fl
 	orderedSort := orderedmap.NewOrderedMap[string, int]()
 	orderedSort.Set("score", 1)
 
-	messages, notFound, err := pool.getFromStorage(ctx, ids, queue, orderedSort, false)
+	messages, notFound, err := pool.getFromStorage(storageCtx, ids, queue, orderedSort, false)
 	if err != nil {
 		return nil, err
 	}
@@ -339,9 +341,21 @@ func (pool *Queue) Pull(ctx context.Context, queue string, n int64, minScore *fl
 	}
 
 	// Retry not found elements
-	retryMessages, retryNotFound, err := pool.getFromStorage(ctx, notFound, queue, orderedSort, true)
+	retryCtx := storageCtx
+	cancelRetry := func() {}
+	retryWasAttempted := storage.ReadRetryAttempted(storageCtx)
+	if retryWasAttempted {
+		retryCtx, cancelRetry = storage.WithReadRetryAttemptDeadline(storageCtx)
+	}
+	retryMessages, retryNotFound, err := pool.getFromStorage(retryCtx, notFound, queue, orderedSort, true)
+	cancelRetry()
 	if err != nil {
 		return nil, err
+	}
+	if retryWasAttempted {
+		if deadline, ok := storage.ReadRetryDeadline(storageCtx); ok && !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("primary storage lookup completed after the ack deadline; discarding results: %w", context.DeadlineExceeded)
+		}
 	}
 
 	if len(retryNotFound) > 0 {

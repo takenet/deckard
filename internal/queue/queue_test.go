@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 	"github.com/takenet/deckard/internal/queue/message"
 	"github.com/takenet/deckard/internal/queue/score"
 	"github.com/takenet/deckard/internal/queue/storage"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.uber.org/mock/gomock"
 )
 
@@ -60,6 +63,282 @@ func TestPull(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, *messages, 1, "expected one message")
 	require.Equal(t, (*messages)[0], message.Message{ID: "123", Queue: "test"})
+}
+
+func TestPullPassesAckDeadlineAsRetryOnlyStorageLimit(t *testing.T) {
+	tests := []struct {
+		name          string
+		ackDeadlineMs int64
+		expectedMs    int64
+		readDelay     time.Duration
+		firstMissing  bool
+	}{
+		{name: "default deadline", expectedMs: cache.DefaultTimeoutMs},
+		{name: "short deadline", ackDeadlineMs: 1, expectedMs: 1, readDelay: 10 * time.Millisecond},
+		{name: "negative deadline", ackDeadlineMs: -1},
+		{name: "retry lookup gets the same deadline", ackDeadlineMs: 100, expectedMs: 100, firstMissing: true},
+		{name: "short retry lookup succeeds past the lease", ackDeadlineMs: 1, expectedMs: 1, readDelay: 10 * time.Millisecond, firstMissing: true},
+		{name: "negative retry lookup still succeeds", ackDeadlineMs: -1, firstMissing: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			mockStorage := mocks.NewMockStorage(mockCtrl)
+			mockCache := mocks.NewMockCache(mockCtrl)
+			expectedDeadlineStart := time.Now().Truncate(time.Millisecond).Add(time.Duration(tt.expectedMs) * time.Millisecond)
+
+			mockCache.EXPECT().PullMessages(gomock.Any(), "test", int64(1), nil, nil, tt.ackDeadlineMs).
+				Return([]string{"123"}, nil)
+			findCalls := 1
+			if tt.firstMissing {
+				findCalls++
+			}
+			var firstDeadline time.Time
+			for call := 1; call <= findCalls; call++ {
+				callNumber := call
+				mockStorage.EXPECT().Find(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(ctx context.Context, _ *storage.FindOptions) ([]message.Message, error) {
+						deadline, ok := storage.ReadRetryDeadline(ctx)
+						require.True(t, ok)
+						require.False(t, deadline.Before(expectedDeadlineStart))
+						require.False(t, deadline.After(expectedDeadlineStart.Add(time.Second)))
+						if callNumber == 1 {
+							firstDeadline = deadline
+						} else {
+							require.Equal(t, firstDeadline, deadline)
+						}
+						require.NoError(t, ctx.Err())
+						if tt.firstMissing && callNumber == 1 {
+							return nil, nil
+						}
+						time.Sleep(tt.readDelay)
+						if tt.readDelay > 0 {
+							require.False(t, time.Now().Before(deadline))
+						}
+						require.NoError(t, ctx.Err())
+						return []message.Message{{ID: "123", Queue: "test"}}, nil
+					},
+				)
+			}
+
+			q := NewQueue(nil, mockStorage, nil, mockCache)
+			messages, err := q.Pull(context.Background(), "test", 1, nil, nil, tt.ackDeadlineMs)
+
+			require.NoError(t, err)
+			require.Equal(t, []message.Message{{ID: "123", Queue: "test"}}, *messages)
+		})
+	}
+}
+
+func TestPullBoundsPrimaryLookupAfterRetriedRead(t *testing.T) {
+	tests := []struct {
+		name             string
+		ackDeadlineMs    int64
+		firstReadDelay   time.Duration
+		followupBehavior string
+		expectedError    error
+	}{
+		{
+			name:             "cancels a follow-up that crosses the lease",
+			ackDeadlineMs:    500,
+			followupBehavior: "wait for cancellation",
+			expectedError:    context.Canceled,
+		},
+		{
+			name:             "allows a follow-up that succeeds within the lease",
+			ackDeadlineMs:    1_000,
+			followupBehavior: "succeed",
+		},
+		{
+			name:             "cancels a follow-up when the lease expired before it started",
+			ackDeadlineMs:    500,
+			firstReadDelay:   600 * time.Millisecond,
+			followupBehavior: "return context error",
+			expectedError:    context.Canceled,
+		},
+		{
+			name:             "discards a result returned after the lease",
+			ackDeadlineMs:    500,
+			followupBehavior: "succeed late",
+			expectedError:    context.DeadlineExceeded,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			mockStorage := mocks.NewMockStorage(mockCtrl)
+			mockCache := mocks.NewMockCache(mockCtrl)
+
+			mockCache.EXPECT().PullMessages(gomock.Any(), "test", int64(1), nil, nil, tt.ackDeadlineMs).
+				Return([]string{"123"}, nil)
+			var firstDeadline time.Time
+			mockStorage.EXPECT().Find(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ *storage.FindOptions) ([]message.Message, error) {
+					firstDeadline, _ = storage.ReadRetryDeadline(ctx)
+					storage.MarkReadRetryAttempt(ctx)
+					time.Sleep(tt.firstReadDelay)
+					return nil, nil
+				},
+			)
+			mockStorage.EXPECT().Find(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ *storage.FindOptions) ([]message.Message, error) {
+					deadline, ok := storage.ReadRetryDeadline(ctx)
+					require.True(t, ok)
+					require.Equal(t, firstDeadline, deadline)
+
+					switch tt.followupBehavior {
+					case "wait for cancellation":
+						require.NoError(t, ctx.Err())
+						select {
+						case <-ctx.Done():
+							require.False(t, time.Now().Before(deadline))
+							return nil, ctx.Err()
+						case <-time.After(time.Second):
+							return []message.Message{{ID: "123", Queue: "test"}}, nil
+						}
+					case "return context error":
+						require.ErrorIs(t, ctx.Err(), context.Canceled)
+						return nil, ctx.Err()
+					case "succeed late":
+						time.Sleep(time.Duration(tt.ackDeadlineMs+100) * time.Millisecond)
+						return []message.Message{{ID: "123", Queue: "test"}}, nil
+					default:
+						require.NoError(t, ctx.Err())
+						return []message.Message{{ID: "123", Queue: "test"}}, nil
+					}
+				},
+			)
+
+			q := NewQueue(nil, mockStorage, nil, mockCache)
+			messages, err := q.Pull(context.Background(), "test", 1, nil, nil, tt.ackDeadlineMs)
+
+			if tt.expectedError != nil {
+				require.ErrorIs(t, err, tt.expectedError)
+				require.Nil(t, messages)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []message.Message{{ID: "123", Queue: "test"}}, *messages)
+		})
+	}
+}
+
+func TestPullDoesNotRemoveOrAuditMessagesWhenLateFollowupReturnsPartialResults(t *testing.T) {
+	tests := []struct {
+		name     string
+		messages []message.Message
+	}{
+		{name: "empty result"},
+		{name: "partial result", messages: []message.Message{{ID: "1", Queue: "test"}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			mockStorage := mocks.NewMockStorage(mockCtrl)
+			mockCache := mocks.NewMockCache(mockCtrl)
+			mockAuditor := mocks.NewMockAuditor(mockCtrl)
+
+			mockCache.EXPECT().PullMessages(gomock.Any(), "test", int64(2), nil, nil, int64(200)).
+				Return([]string{"1", "2"}, nil)
+			mockStorage.EXPECT().Find(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ *storage.FindOptions) ([]message.Message, error) {
+					storage.MarkReadRetryAttempt(ctx)
+					return nil, nil
+				},
+			)
+			mockStorage.EXPECT().Find(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, *storage.FindOptions) ([]message.Message, error) {
+					time.Sleep(300 * time.Millisecond)
+					return tt.messages, nil
+				},
+			)
+
+			q := NewQueue(mockAuditor, mockStorage, nil, mockCache)
+			messages, err := q.Pull(context.Background(), "test", 2, nil, nil, 200)
+
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Nil(t, messages)
+		})
+	}
+}
+
+type pullRetryMongoCollection struct {
+	storage.MongoCollectionInterface
+	find func(context.Context) (*mongo.Cursor, error)
+}
+
+func (collection *pullRetryMongoCollection) Find(ctx context.Context, _ interface{}, _ ...options.Lister[options.FindOptions]) (*mongo.Cursor, error) {
+	return collection.find(ctx)
+}
+
+func TestPullBoundsPrimaryReadAfterMongoStorageRetries(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockCache := mocks.NewMockCache(mockCtrl)
+	mockCache.EXPECT().PullMessages(gomock.Any(), "test", int64(1), nil, nil, int64(1_000)).
+		Return([]string{"123"}, nil)
+
+	startedAt := time.Now()
+	secondaryCalls := 0
+	secondaryCollection := &pullRetryMongoCollection{
+		find: func(context.Context) (*mongo.Cursor, error) {
+			secondaryCalls++
+			if secondaryCalls == 1 {
+				return nil, mongo.CommandError{Code: 11602, Message: "transient replica failover"}
+			}
+			return mongo.NewCursorFromDocuments([]interface{}{}, nil, nil)
+		},
+	}
+	primaryCalls := 0
+	primaryCollection := &pullRetryMongoCollection{
+		find: func(ctx context.Context) (*mongo.Cursor, error) {
+			primaryCalls++
+			deadline, ok := storage.ReadRetryDeadline(ctx)
+			require.True(t, ok)
+			require.True(t, deadline.After(time.Now()))
+			require.LessOrEqual(t, deadline.Sub(startedAt), time.Duration(1_100)*time.Millisecond)
+			_, hasContextDeadline := ctx.Deadline()
+			require.False(t, hasContextDeadline)
+
+			select {
+			case <-ctx.Done():
+				require.False(t, time.Now().Before(deadline))
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+				return nil, fmt.Errorf("primary read was not canceled by the ack lease")
+			}
+		},
+	}
+	mongoStorage := storage.NewMongoStorageWithCollections(secondaryCollection, primaryCollection)
+	q := NewQueue(nil, mongoStorage, nil, mockCache)
+
+	messages, err := q.Pull(context.Background(), "test", 1, nil, nil, 1_000)
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, messages)
+	require.Equal(t, 2, secondaryCalls)
+	require.Equal(t, 1, primaryCalls)
+}
+
+func TestPullRetryDeadlineClampsMaximumAckDeadline(t *testing.T) {
+	startedAt := time.Now()
+
+	deadline := pullRetryDeadline(startedAt, math.MaxInt64)
+
+	require.True(t, deadline.After(startedAt))
+}
+
+func TestPullRetryDeadlineRoundsStartDownToMilliseconds(t *testing.T) {
+	startedAt := time.Unix(1, 999_999_999)
+
+	deadline := pullRetryDeadline(startedAt, 100)
+
+	require.Equal(t, startedAt.Truncate(time.Millisecond).Add(100*time.Millisecond), deadline)
 }
 
 func TestAckStorageErrorShouldResultError(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,12 @@ import (
 
 var errStorageUriRequired = errors.New("storage.uri (DECKARD_STORAGE_URI) is required when storage.type is MONGODB")
 
+const (
+	mongoReadMaxAttempts    = 3
+	mongoReadRetryBaseDelay = 50 * time.Millisecond
+	mongoCursorCloseTimeout = 100 * time.Millisecond
+)
+
 type MongoCollectionInterface interface {
 	UpdateOne(ctx context.Context, filter interface{}, update interface{}, opts ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error)
 	BulkWrite(ctx context.Context, models []mongo.WriteModel,
@@ -45,8 +52,9 @@ type MongoStorage struct {
 	client                        *mongo.Client
 	clientPrimaryPreference       *mongo.Client
 	messagesCollection            MongoCollectionInterface
-	messagesCollectionPrimaryRead *mongo.Collection
+	messagesCollectionPrimaryRead MongoCollectionInterface
 	queueConfigurationCollection  *mongo.Collection
+	cursorReader                  func(context.Context, mongoCursorReader, int64) ([]message.Message, error)
 }
 
 var _ Storage = &MongoStorage{}
@@ -85,13 +93,23 @@ func NewMongoStorage(ctx context.Context) (*MongoStorage, error) {
 	queueCollection := config.MongoCollection.Get()
 	queueConfigurationCollection := config.MongoQueueConfigurationCollection.Get()
 
+	storage := NewMongoStorageWithCollections(
+		clientSecondaryPreference.Database(database).Collection(queueCollection),
+		clientPrimaryPreference.Database(database).Collection(queueCollection),
+	)
+	storage.client = clientSecondaryPreference
+	storage.clientPrimaryPreference = clientPrimaryPreference
+	storage.queueConfigurationCollection = clientSecondaryPreference.Database(database).Collection(queueConfigurationCollection)
+
+	return storage, nil
+}
+
+// NewMongoStorageWithCollections creates MongoStorage using the supplied message collections.
+func NewMongoStorageWithCollections(messagesCollection, messagesCollectionPrimaryRead MongoCollectionInterface) *MongoStorage {
 	return &MongoStorage{
-		client:                        clientSecondaryPreference,
-		clientPrimaryPreference:       clientPrimaryPreference,
-		messagesCollection:            clientSecondaryPreference.Database(database).Collection(queueCollection),
-		messagesCollectionPrimaryRead: clientPrimaryPreference.Database(database).Collection(queueCollection),
-		queueConfigurationCollection:  clientSecondaryPreference.Database(database).Collection(queueConfigurationCollection),
-	}, nil
+		messagesCollection:            messagesCollection,
+		messagesCollectionPrimaryRead: messagesCollectionPrimaryRead,
+	}
 }
 
 func createOptions() (*options.ClientOptions, error) {
@@ -391,20 +409,184 @@ func (storage *MongoStorage) Find(ctx context.Context, opt *FindOptions) ([]mess
 		collection = storage.messagesCollectionPrimaryRead
 	}
 
-	cursor, err := collection.Find(ctx, mongoFilter, findOptions)
+	return retryMongoRead(ctx, func(ctx context.Context) ([]message.Message, error) {
+		return findMessages(ctx, collection, mongoFilter, findOptions, opt.Limit, storage.cursorReader)
+	})
+}
+
+func retryMongoRead(ctx context.Context, read func(context.Context) ([]message.Message, error)) ([]message.Message, error) {
+	var lastReadErr error
+	for attempt := 1; attempt <= mongoReadMaxAttempts; attempt++ {
+		messages, err := readMongoReadAttempt(ctx, attempt, lastReadErr, read)
+		if err == nil {
+			return messages, nil
+		}
+		if attempt == mongoReadMaxAttempts || !isTransientMongoReadError(err) {
+			return nil, err
+		}
+		lastReadErr = err
+		if err := waitForMongoReadRetry(ctx, attempt, err); err != nil {
+			return nil, err
+		}
+	}
+
+	return nil, errors.New("MongoDB read attempts exhausted")
+}
+
+func readMongoReadAttempt(ctx context.Context, attempt int, lastReadErr error, read func(context.Context) ([]message.Message, error)) ([]message.Message, error) {
+	readCtx := ctx
+	cancelRead := func() {}
+	if attempt > 1 {
+		if deadline, ok := ReadRetryDeadline(ctx); ok {
+			if !time.Now().Before(deadline) {
+				return nil, fmt.Errorf("MongoDB retry not started before the ack deadline: %w", lastReadErr)
+			}
+			readCtx, cancelRead = withReadRetryDeadline(ctx, deadline)
+		}
+		MarkReadRetryAttempt(ctx)
+	}
+
+	messages, readErr := read(readCtx)
+	readCtxErr := readCtx.Err()
+	cancelRead()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if readErr == nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctxErr, readErr))
+	}
+	if attempt > 1 && readCtxErr != nil {
+		if readErr == nil {
+			return nil, fmt.Errorf("MongoDB read retry exceeded the ack deadline; discarding results: %w", errors.Join(readCtxErr, lastReadErr))
+		}
+		return nil, fmt.Errorf("MongoDB read retry exceeded the ack deadline: %w", errors.Join(readCtxErr, lastReadErr, readErr))
+	}
+	if readErr == nil && attempt > 1 {
+		if deadline, ok := ReadRetryDeadline(ctx); ok && !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("MongoDB read retry completed after the ack deadline; discarding results: %w", lastReadErr)
+		}
+	}
+
+	return messages, readErr
+}
+
+func isTransientMongoReadError(err error) bool {
+	var commandErr mongo.CommandError
+	if errors.As(err, &commandErr) && commandErr.IsMaxTimeMSExpiredError() {
+		return false
+	}
+
+	if mongo.IsNetworkError(err) {
+		return true
+	}
+
+	var labeledErr mongo.LabeledError
+	if errors.As(err, &labeledErr) && labeledErr.HasErrorLabel("RetryableReadError") {
+		return true
+	}
+
+	var serverErr mongo.ServerError
+	if errors.As(err, &serverErr) {
+		for _, code := range serverErr.ErrorCodes() {
+			if isRetryableMongoReadCode(code) {
+				return true
+			}
+		}
+	}
+
+	return mongo.IsTimeout(err)
+}
+
+func isRetryableMongoReadCode(code int) bool {
+	// See MongoDB's retryable read codes and error-code reference:
+	// https://www.mongodb.com/docs/manual/core/retryable-reads/#retryable-read-error-codes
+	// https://www.mongodb.com/docs/manual/reference/error-codes/
+	switch code {
+	case 6, 7, 89, 91, 134, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436:
+		return true
+	default:
+		return false
+	}
+}
+
+func findMessages(ctx context.Context, collection MongoCollectionInterface, filter bson.M, findOptions options.Lister[options.FindOptions], limit int64, cursorReader func(context.Context, mongoCursorReader, int64) ([]message.Message, error)) ([]message.Message, error) {
+	cursor, err := collection.Find(ctx, filter, findOptions)
 	if err != nil {
 		return nil, fmt.Errorf("error finding storage elements: %w", err)
 	}
 
-	messages := make([]message.Message, 0, opt.Limit)
+	if cursorReader != nil {
+		return cursorReader(ctx, cursor, limit)
+	}
 
-	cursorErr := cursor.All(ctx, &messages)
+	return readMessagesFromCursor(ctx, cursor, limit)
+}
 
-	if cursorErr != nil {
+type mongoCursorReader interface {
+	Next(context.Context) bool
+	Decode(any) error
+	Err() error
+	Close(context.Context) error
+}
+
+func readMessagesFromCursor(ctx context.Context, cursor mongoCursorReader, limit int64) (messages []message.Message, err error) {
+	messages = make([]message.Message, 0, limit)
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mongoCursorCloseTimeout)
+		defer cancel()
+		if closeErr := cursor.Close(closeCtx); closeErr != nil {
+			messages = nil
+			err = errors.Join(err, fmt.Errorf("error closing cursor: %w", closeErr))
+		}
+	}()
+
+	for cursor.Next(ctx) {
+		var current message.Message
+		if decodeErr := cursor.Decode(&current); decodeErr != nil {
+			return nil, fmt.Errorf("error to decode cursor: %w", decodeErr)
+		}
+		messages = append(messages, current)
+	}
+
+	if cursorErr := cursor.Err(); cursorErr != nil {
 		return nil, fmt.Errorf("error to fetch cursor: %w", cursorErr)
 	}
 
 	return messages, nil
+}
+
+func waitForMongoReadRetry(ctx context.Context, attempt int, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctxErr, err))
+	}
+
+	retryDelay := mongoReadRetryBaseDelay*time.Duration(1<<(attempt-1)) +
+		time.Duration(rand.Int64N(int64(mongoReadRetryBaseDelay)))
+	if deadline, ok := ReadRetryDeadline(ctx); ok && time.Until(deadline) <= retryDelay {
+		return err
+	}
+	logger.S(ctx).Warnf("Transient MongoDB read failure (%d/%d attempts). Retrying in %s: %v",
+		attempt, mongoReadMaxAttempts, retryDelay, err)
+
+	timer := time.NewTimer(retryDelay)
+	defer timer.Stop()
+	return waitForRetryOrContext(ctx, timer.C, err)
+}
+
+func waitForRetryOrContext(ctx context.Context, timer <-chan time.Time, err error) error {
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctx.Err(), err))
+	case <-timer:
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("MongoDB read retry canceled: %w", errors.Join(ctxErr, err))
+		}
+		if deadline, ok := ReadRetryDeadline(ctx); ok && !time.Now().Before(deadline) {
+			return err
+		}
+		return nil
+	}
 }
 
 func (storage *MongoStorage) Remove(ctx context.Context, queue string, ids ...string) (deleted int64, err error) {
@@ -689,9 +871,15 @@ func (storage *MongoStorage) GetStringInternalId(_ context.Context, message *mes
 }
 
 func (storage *MongoStorage) Close(ctx context.Context) error {
-	err := storage.client.Disconnect(ctx)
+	var err error
+	if storage.client != nil {
+		err = storage.client.Disconnect(ctx)
+	}
 
-	secondErr := storage.clientPrimaryPreference.Disconnect(ctx)
+	var secondErr error
+	if storage.clientPrimaryPreference != nil {
+		secondErr = storage.clientPrimaryPreference.Disconnect(ctx)
+	}
 
 	if err != nil {
 		return err
