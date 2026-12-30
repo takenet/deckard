@@ -62,6 +62,66 @@ func TestPull(t *testing.T) {
 	require.Equal(t, (*messages)[0], message.Message{ID: "123", Queue: "test"})
 }
 
+func TestPullPassesAckDeadlineAsRetryOnlyStorageLimit(t *testing.T) {
+	tests := []struct {
+		name          string
+		ackDeadlineMs int64
+		expectedMs    int64
+		readDelay     time.Duration
+		firstMissing  bool
+	}{
+		{name: "default deadline", expectedMs: cache.DefaultTimeoutMs},
+		{name: "short deadline", ackDeadlineMs: 1, expectedMs: 1, readDelay: 10 * time.Millisecond},
+		{name: "negative deadline", ackDeadlineMs: -1},
+		{name: "retry lookup gets the same deadline", ackDeadlineMs: 100, expectedMs: 100, firstMissing: true},
+		{name: "short retry lookup succeeds past the lease", ackDeadlineMs: 1, expectedMs: 1, readDelay: 10 * time.Millisecond, firstMissing: true},
+		{name: "negative retry lookup still succeeds", ackDeadlineMs: -1, firstMissing: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			mockStorage := mocks.NewMockStorage(mockCtrl)
+			mockCache := mocks.NewMockCache(mockCtrl)
+			startedAt := time.Now()
+
+			mockCache.EXPECT().PullMessages(gomock.Any(), "test", int64(1), nil, nil, tt.ackDeadlineMs).
+				Return([]string{"123"}, nil)
+			findCalls := 1
+			if tt.firstMissing {
+				findCalls++
+			}
+			for call := 1; call <= findCalls; call++ {
+				callNumber := call
+				mockStorage.EXPECT().Find(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(ctx context.Context, _ *storage.FindOptions) ([]message.Message, error) {
+						deadline, ok := storage.ReadRetryDeadline(ctx)
+						require.True(t, ok)
+						require.WithinDuration(t, startedAt.Add(time.Duration(tt.expectedMs)*time.Millisecond), deadline, time.Second)
+						require.NoError(t, ctx.Err())
+						if tt.firstMissing && callNumber == 1 {
+							return nil, nil
+						}
+						time.Sleep(tt.readDelay)
+						if tt.readDelay > 0 {
+							require.False(t, time.Now().Before(deadline))
+						}
+						require.NoError(t, ctx.Err())
+						return []message.Message{{ID: "123", Queue: "test"}}, nil
+					},
+				)
+			}
+
+			q := NewQueue(nil, mockStorage, nil, mockCache)
+			messages, err := q.Pull(context.Background(), "test", 1, nil, nil, tt.ackDeadlineMs)
+
+			require.NoError(t, err)
+			require.Equal(t, []message.Message{{ID: "123", Queue: "test"}}, *messages)
+		})
+	}
+}
+
 func TestAckStorageErrorShouldResultError(t *testing.T) {
 	t.Parallel()
 
