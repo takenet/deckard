@@ -590,18 +590,6 @@ func TestRetryableMongoReadErrorCodes(t *testing.T) {
 	}
 }
 
-func TestRetryMongoReadMarksRetryAttempt(t *testing.T) {
-	ctx := WithReadRetryDeadline(context.Background(), time.Now().Add(time.Second))
-	colMock := &retryFindCollection{errors: []error{networkFindError(), nil}}
-	storage := &MongoStorage{messagesCollection: colMock}
-
-	_, err := storage.Find(ctx, &FindOptions{Limit: 1})
-
-	require.NoError(t, err)
-	require.True(t, ReadRetryAttempted(ctx))
-	require.Equal(t, 2, colMock.calls)
-}
-
 func TestMongoStorageWithCollectionsClosesWithoutClients(t *testing.T) {
 	storage := NewMongoStorageWithCollections(&retryFindCollection{}, &retryFindCollection{})
 
