@@ -7,6 +7,7 @@ import (
 )
 
 func pullRetryDeadline(startedAt time.Time, ackDeadlineMs int64) time.Time {
+	startedAt = startedAt.Truncate(time.Millisecond)
 	if ackDeadlineMs == 0 {
 		ackDeadlineMs = cache.DefaultTimeoutMs
 	}

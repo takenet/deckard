@@ -31,6 +31,7 @@ var errStorageUriRequired = errors.New("storage.uri (DECKARD_STORAGE_URI) is req
 const (
 	mongoReadMaxAttempts    = 3
 	mongoReadRetryBaseDelay = 50 * time.Millisecond
+	mongoCursorCloseTimeout = 100 * time.Millisecond
 )
 
 type MongoCollectionInterface interface {
@@ -92,13 +93,23 @@ func NewMongoStorage(ctx context.Context) (*MongoStorage, error) {
 	queueCollection := config.MongoCollection.Get()
 	queueConfigurationCollection := config.MongoQueueConfigurationCollection.Get()
 
+	storage := NewMongoStorageWithCollections(
+		clientSecondaryPreference.Database(database).Collection(queueCollection),
+		clientPrimaryPreference.Database(database).Collection(queueCollection),
+	)
+	storage.client = clientSecondaryPreference
+	storage.clientPrimaryPreference = clientPrimaryPreference
+	storage.queueConfigurationCollection = clientSecondaryPreference.Database(database).Collection(queueConfigurationCollection)
+
+	return storage, nil
+}
+
+// NewMongoStorageWithCollections creates MongoStorage using the supplied message collections.
+func NewMongoStorageWithCollections(messagesCollection, messagesCollectionPrimaryRead MongoCollectionInterface) *MongoStorage {
 	return &MongoStorage{
-		client:                        clientSecondaryPreference,
-		clientPrimaryPreference:       clientPrimaryPreference,
-		messagesCollection:            clientSecondaryPreference.Database(database).Collection(queueCollection),
-		messagesCollectionPrimaryRead: clientPrimaryPreference.Database(database).Collection(queueCollection),
-		queueConfigurationCollection:  clientSecondaryPreference.Database(database).Collection(queueConfigurationCollection),
-	}, nil
+		messagesCollection:            messagesCollection,
+		messagesCollectionPrimaryRead: messagesCollectionPrimaryRead,
+	}
 }
 
 func createOptions() (*options.ClientOptions, error) {
@@ -513,13 +524,33 @@ func findMessages(ctx context.Context, collection MongoCollectionInterface, filt
 }
 
 type mongoCursorReader interface {
-	All(context.Context, any) error
+	Next(context.Context) bool
+	Decode(any) error
+	Err() error
+	Close(context.Context) error
 }
 
-func readMessagesFromCursor(ctx context.Context, cursor mongoCursorReader, limit int64) ([]message.Message, error) {
-	messages := make([]message.Message, 0, limit)
-	if err := cursor.All(ctx, &messages); err != nil {
-		return nil, fmt.Errorf("error to fetch cursor: %w", err)
+func readMessagesFromCursor(ctx context.Context, cursor mongoCursorReader, limit int64) (messages []message.Message, err error) {
+	messages = make([]message.Message, 0, limit)
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mongoCursorCloseTimeout)
+		defer cancel()
+		if closeErr := cursor.Close(closeCtx); closeErr != nil {
+			messages = nil
+			err = errors.Join(err, fmt.Errorf("error closing cursor: %w", closeErr))
+		}
+	}()
+
+	for cursor.Next(ctx) {
+		var current message.Message
+		if decodeErr := cursor.Decode(&current); decodeErr != nil {
+			return nil, fmt.Errorf("error to decode cursor: %w", decodeErr)
+		}
+		messages = append(messages, current)
+	}
+
+	if cursorErr := cursor.Err(); cursorErr != nil {
+		return nil, fmt.Errorf("error to fetch cursor: %w", cursorErr)
 	}
 
 	return messages, nil
@@ -840,9 +871,15 @@ func (storage *MongoStorage) GetStringInternalId(_ context.Context, message *mes
 }
 
 func (storage *MongoStorage) Close(ctx context.Context) error {
-	err := storage.client.Disconnect(ctx)
+	var err error
+	if storage.client != nil {
+		err = storage.client.Disconnect(ctx)
+	}
 
-	secondErr := storage.clientPrimaryPreference.Disconnect(ctx)
+	var secondErr error
+	if storage.clientPrimaryPreference != nil {
+		secondErr = storage.clientPrimaryPreference.Disconnect(ctx)
+	}
 
 	if err != nil {
 		return err

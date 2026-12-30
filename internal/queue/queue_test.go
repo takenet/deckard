@@ -18,6 +18,8 @@ import (
 	"github.com/takenet/deckard/internal/queue/message"
 	"github.com/takenet/deckard/internal/queue/score"
 	"github.com/takenet/deckard/internal/queue/storage"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.uber.org/mock/gomock"
 )
 
@@ -85,7 +87,7 @@ func TestPullPassesAckDeadlineAsRetryOnlyStorageLimit(t *testing.T) {
 			defer mockCtrl.Finish()
 			mockStorage := mocks.NewMockStorage(mockCtrl)
 			mockCache := mocks.NewMockCache(mockCtrl)
-			expectedDeadlineStart := time.Now().Add(time.Duration(tt.expectedMs) * time.Millisecond)
+			expectedDeadlineStart := time.Now().Truncate(time.Millisecond).Add(time.Duration(tt.expectedMs) * time.Millisecond)
 
 			mockCache.EXPECT().PullMessages(gomock.Any(), "test", int64(1), nil, nil, tt.ackDeadlineMs).
 				Return([]string{"123"}, nil)
@@ -193,6 +195,7 @@ func TestPullBoundsPrimaryLookupAfterRetriedRead(t *testing.T) {
 						require.NoError(t, ctx.Err())
 						select {
 						case <-ctx.Done():
+							require.False(t, time.Now().Before(deadline))
 							return nil, ctx.Err()
 						case <-time.After(time.Second):
 							return []message.Message{{ID: "123", Queue: "test"}}, nil
@@ -265,12 +268,77 @@ func TestPullDoesNotRemoveOrAuditMessagesWhenLateFollowupReturnsPartialResults(t
 	}
 }
 
+type pullRetryMongoCollection struct {
+	storage.MongoCollectionInterface
+	find func(context.Context) (*mongo.Cursor, error)
+}
+
+func (collection *pullRetryMongoCollection) Find(ctx context.Context, _ interface{}, _ ...options.Lister[options.FindOptions]) (*mongo.Cursor, error) {
+	return collection.find(ctx)
+}
+
+func TestPullBoundsPrimaryReadAfterMongoStorageRetries(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockCache := mocks.NewMockCache(mockCtrl)
+	mockCache.EXPECT().PullMessages(gomock.Any(), "test", int64(1), nil, nil, int64(1_000)).
+		Return([]string{"123"}, nil)
+
+	startedAt := time.Now()
+	secondaryCalls := 0
+	secondaryCollection := &pullRetryMongoCollection{
+		find: func(context.Context) (*mongo.Cursor, error) {
+			secondaryCalls++
+			if secondaryCalls == 1 {
+				return nil, mongo.CommandError{Code: 11602, Message: "transient replica failover"}
+			}
+			return mongo.NewCursorFromDocuments([]interface{}{}, nil, nil)
+		},
+	}
+	primaryCalls := 0
+	primaryCollection := &pullRetryMongoCollection{
+		find: func(ctx context.Context) (*mongo.Cursor, error) {
+			primaryCalls++
+			deadline, ok := storage.ReadRetryDeadline(ctx)
+			require.True(t, ok)
+			require.True(t, deadline.After(time.Now()))
+			require.LessOrEqual(t, deadline.Sub(startedAt), time.Duration(1_100)*time.Millisecond)
+			_, hasContextDeadline := ctx.Deadline()
+			require.False(t, hasContextDeadline)
+
+			select {
+			case <-ctx.Done():
+				require.False(t, time.Now().Before(deadline))
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+				return nil, fmt.Errorf("primary read was not canceled by the ack lease")
+			}
+		},
+	}
+	mongoStorage := storage.NewMongoStorageWithCollections(secondaryCollection, primaryCollection)
+	q := NewQueue(nil, mongoStorage, nil, mockCache)
+
+	messages, err := q.Pull(context.Background(), "test", 1, nil, nil, 1_000)
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, messages)
+	require.Equal(t, 2, secondaryCalls)
+	require.Equal(t, 1, primaryCalls)
+}
+
 func TestPullRetryDeadlineClampsMaximumAckDeadline(t *testing.T) {
 	startedAt := time.Now()
 
 	deadline := pullRetryDeadline(startedAt, math.MaxInt64)
 
 	require.True(t, deadline.After(startedAt))
+}
+
+func TestPullRetryDeadlineRoundsStartDownToMilliseconds(t *testing.T) {
+	startedAt := time.Unix(1, 999_999_999)
+
+	deadline := pullRetryDeadline(startedAt, 100)
+
+	require.Equal(t, startedAt.Truncate(time.Millisecond).Add(100*time.Millisecond), deadline)
 }
 
 func TestAckStorageErrorShouldResultError(t *testing.T) {

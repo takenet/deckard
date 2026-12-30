@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -62,8 +63,16 @@ func (col *retryFindCollection) Find(context.Context, interface{}, ...options.Li
 }
 
 type retryCursor struct {
-	messages []message.Message
-	err      error
+	messages           []message.Message
+	err                error
+	closeErr           error
+	index              int
+	closeRemaining     time.Duration
+	closeHasDeadline   bool
+	closeContextErr    error
+	waitForCancel      bool
+	closeWaitForCancel bool
+	nextCalled         chan struct{}
 }
 
 type contextDoneSignal struct {
@@ -80,10 +89,38 @@ func (ctx contextDoneSignal) Done() <-chan struct{} {
 	return ctx.Context.Done()
 }
 
-func (cursor retryCursor) All(_ context.Context, results any) error {
-	messages := results.(*[]message.Message)
-	*messages = append(*messages, cursor.messages...)
+func (cursor *retryCursor) Next(ctx context.Context) bool {
+	if cursor.waitForCancel {
+		close(cursor.nextCalled)
+		<-ctx.Done()
+		cursor.err = ctx.Err()
+		return false
+	}
+	return cursor.index < len(cursor.messages)
+}
+
+func (cursor *retryCursor) Decode(result any) error {
+	messageResult := result.(*message.Message)
+	*messageResult = cursor.messages[cursor.index]
+	cursor.index++
+	return nil
+}
+
+func (cursor *retryCursor) Err() error {
 	return cursor.err
+}
+
+func (cursor *retryCursor) Close(ctx context.Context) error {
+	deadline, hasDeadline := ctx.Deadline()
+	cursor.closeHasDeadline = hasDeadline
+	if hasDeadline {
+		cursor.closeRemaining = time.Until(deadline)
+	}
+	cursor.closeContextErr = ctx.Err()
+	if cursor.closeWaitForCancel {
+		<-ctx.Done()
+	}
+	return cursor.closeErr
 }
 
 func newMockCollection() *MockCollection {
@@ -565,8 +602,14 @@ func TestRetryMongoReadMarksRetryAttempt(t *testing.T) {
 	require.Equal(t, 2, colMock.calls)
 }
 
+func TestMongoStorageWithCollectionsClosesWithoutClients(t *testing.T) {
+	storage := NewMongoStorageWithCollections(&retryFindCollection{}, &retryFindCollection{})
+
+	require.NoError(t, storage.Close(context.Background()))
+}
+
 func TestFindRetriesCursorReadFailureWithoutReturningPartialResults(t *testing.T) {
-	cursors := []retryCursor{
+	cursors := []*retryCursor{
 		{messages: []message.Message{{ID: "partial"}}, err: networkFindError()},
 		{messages: []message.Message{{ID: "complete"}}},
 	}
@@ -587,6 +630,50 @@ func TestFindRetriesCursorReadFailureWithoutReturningPartialResults(t *testing.T
 	require.Equal(t, 0, secondaryCollection.calls)
 	require.Equal(t, 2, primaryCollection.calls)
 	require.Equal(t, []message.Message{{ID: "complete"}}, messages)
+}
+
+func TestReadMessagesFromCursorUsesBoundedCleanupAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	closeErr := errors.New("cursor close failed")
+	cursor := &retryCursor{
+		closeErr:           closeErr,
+		waitForCancel:      true,
+		closeWaitForCancel: true,
+		nextCalled:         make(chan struct{}),
+	}
+	result := make(chan struct {
+		messages []message.Message
+		err      error
+	}, 1)
+
+	go func() {
+		messages, err := readMessagesFromCursor(ctx, cursor, 1)
+		result <- struct {
+			messages []message.Message
+			err      error
+		}{messages: messages, err: err}
+	}()
+
+	select {
+	case <-cursor.nextCalled:
+		cancel()
+	case <-time.After(time.Second):
+		t.Fatal("cursor iteration did not start")
+	}
+
+	select {
+	case readResult := <-result:
+		require.ErrorIs(t, readResult.err, context.Canceled)
+		require.ErrorIs(t, readResult.err, closeErr)
+		require.Nil(t, readResult.messages)
+	case <-time.After(time.Second):
+		t.Fatal("cursor iteration did not stop after cancellation")
+	}
+
+	require.True(t, cursor.closeHasDeadline)
+	require.NoError(t, cursor.closeContextErr)
+	require.Greater(t, cursor.closeRemaining, time.Duration(0))
+	require.LessOrEqual(t, cursor.closeRemaining, 100*time.Millisecond)
 }
 
 func TestRetryMongoReadStopsAfterCancellationDuringRead(t *testing.T) {
