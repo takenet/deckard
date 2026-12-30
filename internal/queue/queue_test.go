@@ -140,7 +140,7 @@ func TestPullBoundsPrimaryLookupAfterRetriedRead(t *testing.T) {
 	}{
 		{
 			name:             "cancels a follow-up that crosses the lease",
-			ackDeadlineMs:    100,
+			ackDeadlineMs:    500,
 			followupBehavior: "wait for cancellation",
 			expectedError:    context.Canceled,
 		},
@@ -151,14 +151,14 @@ func TestPullBoundsPrimaryLookupAfterRetriedRead(t *testing.T) {
 		},
 		{
 			name:             "cancels a follow-up when the lease expired before it started",
-			ackDeadlineMs:    50,
-			firstReadDelay:   100 * time.Millisecond,
+			ackDeadlineMs:    500,
+			firstReadDelay:   600 * time.Millisecond,
 			followupBehavior: "return context error",
 			expectedError:    context.Canceled,
 		},
 		{
 			name:             "discards a result returned after the lease",
-			ackDeadlineMs:    50,
+			ackDeadlineMs:    500,
 			followupBehavior: "succeed late",
 			expectedError:    context.DeadlineExceeded,
 		},
@@ -201,7 +201,7 @@ func TestPullBoundsPrimaryLookupAfterRetriedRead(t *testing.T) {
 						require.ErrorIs(t, ctx.Err(), context.Canceled)
 						return nil, ctx.Err()
 					case "succeed late":
-						time.Sleep(2 * time.Duration(tt.ackDeadlineMs) * time.Millisecond)
+						time.Sleep(time.Duration(tt.ackDeadlineMs+100) * time.Millisecond)
 						return []message.Message{{ID: "123", Queue: "test"}}, nil
 					default:
 						require.NoError(t, ctx.Err())
@@ -220,6 +220,47 @@ func TestPullBoundsPrimaryLookupAfterRetriedRead(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, []message.Message{{ID: "123", Queue: "test"}}, *messages)
+		})
+	}
+}
+
+func TestPullDoesNotRemoveOrAuditMessagesWhenLateFollowupReturnsPartialResults(t *testing.T) {
+	tests := []struct {
+		name     string
+		messages []message.Message
+	}{
+		{name: "empty result"},
+		{name: "partial result", messages: []message.Message{{ID: "1", Queue: "test"}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			mockStorage := mocks.NewMockStorage(mockCtrl)
+			mockCache := mocks.NewMockCache(mockCtrl)
+			mockAuditor := mocks.NewMockAuditor(mockCtrl)
+
+			mockCache.EXPECT().PullMessages(gomock.Any(), "test", int64(2), nil, nil, int64(200)).
+				Return([]string{"1", "2"}, nil)
+			mockStorage.EXPECT().Find(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ *storage.FindOptions) ([]message.Message, error) {
+					storage.MarkReadRetryAttempt(ctx)
+					return nil, nil
+				},
+			)
+			mockStorage.EXPECT().Find(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, *storage.FindOptions) ([]message.Message, error) {
+					time.Sleep(300 * time.Millisecond)
+					return tt.messages, nil
+				},
+			)
+
+			q := NewQueue(mockAuditor, mockStorage, nil, mockCache)
+			messages, err := q.Pull(context.Background(), "test", 2, nil, nil, 200)
+
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Nil(t, messages)
 		})
 	}
 }

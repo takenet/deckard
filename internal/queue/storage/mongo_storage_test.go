@@ -471,7 +471,7 @@ func TestFindRetryPolicy(t *testing.T) {
 		{
 			name:          "stops after the attempt limit",
 			errors:        []error{networkFindError(), networkFindError(), networkFindError(), networkFindError()},
-			expectedCalls: mongoReadMaxAttempts,
+			expectedCalls: 3,
 			expectedError: "broken pipe",
 		},
 		{
@@ -487,9 +487,21 @@ func TestFindRetryPolicy(t *testing.T) {
 			expectedError: "operation exceeded time limit",
 		},
 		{
+			name:          "does not retry max time errors with retryable label",
+			errors:        []error{mongo.CommandError{Code: 50, Name: "MaxTimeMSExpired", Message: "operation exceeded time limit", Labels: []string{"RetryableReadError"}}},
+			expectedCalls: 1,
+			expectedError: "operation exceeded time limit",
+		},
+		{
 			name:          "retries unlabeled replica failover codes",
 			errors:        []error{mongo.CommandError{Code: 11602, Message: "replica state changed"}, nil},
 			expectedCalls: 2,
+		},
+		{
+			name:          "does not retry unauthorized server errors",
+			errors:        []error{mongo.CommandError{Code: 13, Message: "unauthorized"}},
+			expectedCalls: 1,
+			expectedError: "unauthorized",
 		},
 	}
 
@@ -505,8 +517,38 @@ func TestFindRetryPolicy(t *testing.T) {
 				require.Empty(t, messages)
 			} else {
 				require.ErrorContains(t, err, tt.expectedError)
+				require.Nil(t, messages)
 			}
 			require.Equal(t, tt.expectedCalls, colMock.calls)
+		})
+	}
+}
+
+func TestRetryableMongoReadErrorCodes(t *testing.T) {
+	tests := []struct {
+		code      int
+		retryable bool
+	}{
+		{code: 6, retryable: true},
+		{code: 7, retryable: true},
+		{code: 89, retryable: true},
+		{code: 91, retryable: true},
+		{code: 134, retryable: true},
+		{code: 189, retryable: true},
+		{code: 262, retryable: true},
+		{code: 9001, retryable: true},
+		{code: 10107, retryable: true},
+		{code: 11600, retryable: true},
+		{code: 11602, retryable: true},
+		{code: 13435, retryable: true},
+		{code: 13436, retryable: true},
+		{code: 2},
+		{code: 50},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("code_%d", tt.code), func(t *testing.T) {
+			require.Equal(t, tt.retryable, isRetryableMongoReadCode(tt.code))
 		})
 	}
 }
@@ -528,17 +570,63 @@ func TestFindRetriesCursorReadFailureWithoutReturningPartialResults(t *testing.T
 		{messages: []message.Message{{ID: "partial"}}, err: networkFindError()},
 		{messages: []message.Message{{ID: "complete"}}},
 	}
-	calls := 0
+	secondaryCollection := &retryFindCollection{}
+	primaryCollection := &retryFindCollection{}
+	storage := &MongoStorage{
+		messagesCollection:            secondaryCollection,
+		messagesCollectionPrimaryRead: primaryCollection,
+		cursorReader: func(ctx context.Context, _ mongoCursorReader, limit int64) ([]message.Message, error) {
+			cursor := cursors[primaryCollection.calls-1]
+			return readMessagesFromCursor(ctx, cursor, limit)
+		},
+	}
 
-	messages, err := retryMongoRead(context.Background(), func(ctx context.Context) ([]message.Message, error) {
-		cursor := cursors[calls]
-		calls++
-		return readMessagesFromCursor(ctx, cursor, 1)
-	})
+	messages, err := storage.Find(context.Background(), &FindOptions{Limit: 1, Retry: true})
 
 	require.NoError(t, err)
-	require.Equal(t, 2, calls)
+	require.Equal(t, 0, secondaryCollection.calls)
+	require.Equal(t, 2, primaryCollection.calls)
 	require.Equal(t, []message.Message{{ID: "complete"}}, messages)
+}
+
+func TestRetryMongoReadStopsAfterCancellationDuringRead(t *testing.T) {
+	tests := []struct {
+		name              string
+		cancelOnAttempt   int
+		returnError       bool
+		expectedReadCalls int
+	}{
+		{name: "initial read returns success", cancelOnAttempt: 1, expectedReadCalls: 1},
+		{name: "initial read returns transient error", cancelOnAttempt: 1, returnError: true, expectedReadCalls: 1},
+		{name: "retry read returns transient error", cancelOnAttempt: 2, returnError: true, expectedReadCalls: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+
+			messages, err := retryMongoRead(ctx, func(context.Context) ([]message.Message, error) {
+				calls++
+				if calls != tt.cancelOnAttempt {
+					return nil, networkFindError()
+				}
+				cancel()
+				if tt.returnError {
+					return nil, networkFindError()
+				}
+				return []message.Message{{ID: "late"}}, nil
+			})
+
+			require.ErrorIs(t, err, context.Canceled)
+			if tt.returnError {
+				require.ErrorContains(t, err, "broken pipe")
+			}
+			require.Nil(t, messages)
+			require.Equal(t, tt.expectedReadCalls, calls)
+		})
+	}
 }
 
 func TestWaitForRetryReturnsWhenContextIsCanceled(t *testing.T) {

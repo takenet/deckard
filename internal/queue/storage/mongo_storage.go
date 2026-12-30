@@ -51,8 +51,9 @@ type MongoStorage struct {
 	client                        *mongo.Client
 	clientPrimaryPreference       *mongo.Client
 	messagesCollection            MongoCollectionInterface
-	messagesCollectionPrimaryRead *mongo.Collection
+	messagesCollectionPrimaryRead MongoCollectionInterface
 	queueConfigurationCollection  *mongo.Collection
+	cursorReader                  func(context.Context, mongoCursorReader, int64) ([]message.Message, error)
 }
 
 var _ Storage = &MongoStorage{}
@@ -398,7 +399,7 @@ func (storage *MongoStorage) Find(ctx context.Context, opt *FindOptions) ([]mess
 	}
 
 	return retryMongoRead(ctx, func(ctx context.Context) ([]message.Message, error) {
-		return findMessages(ctx, collection, mongoFilter, findOptions, opt.Limit)
+		return findMessages(ctx, collection, mongoFilter, findOptions, opt.Limit, storage.cursorReader)
 	})
 }
 
@@ -498,10 +499,14 @@ func isRetryableMongoReadCode(code int) bool {
 	}
 }
 
-func findMessages(ctx context.Context, collection MongoCollectionInterface, filter bson.M, findOptions options.Lister[options.FindOptions], limit int64) ([]message.Message, error) {
+func findMessages(ctx context.Context, collection MongoCollectionInterface, filter bson.M, findOptions options.Lister[options.FindOptions], limit int64, cursorReader func(context.Context, mongoCursorReader, int64) ([]message.Message, error)) ([]message.Message, error) {
 	cursor, err := collection.Find(ctx, filter, findOptions)
 	if err != nil {
 		return nil, fmt.Errorf("error finding storage elements: %w", err)
+	}
+
+	if cursorReader != nil {
+		return cursorReader(ctx, cursor, limit)
 	}
 
 	return readMessagesFromCursor(ctx, cursor, limit)
